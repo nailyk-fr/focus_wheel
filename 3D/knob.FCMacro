@@ -1,0 +1,434 @@
+import FreeCAD as App
+import Part
+import math
+import os
+
+try:
+    from FreeCAD import Vector
+except Exception:
+    Vector = App.Vector
+
+
+# ============================================================
+# FOCUS WHEEL — ENCODER KNOB V4
+# Low profile, elevated, translucent, spline socket
+#
+# Standalone FreeCAD macro
+# Units: mm
+#
+# Main body: 8 mm
+# Underside hub extension: 4 mm
+# Total hub length: 12 mm
+# Socket depth: 10 mm
+# ============================================================
+
+
+# ======================== PARAMETERS ========================
+
+# Main knob body
+KNOB_DIAMETER = 24.0 *2
+KNOB_HEIGHT = 8.0
+
+TOP_THICKNESS = 2.0
+SIDE_WALL = 1.5
+
+TOP_EDGE_RADIUS = 0.5
+
+# Elevation above enclosure
+KNOB_LIFT = 4.0
+
+# Central hub
+HUB_DIAMETER = 9.0
+
+# Shaft socket
+SOCKET_DEPTH = 10.0
+
+SOCKET_ENTRANCE_DIAMETER = 6.2
+SOCKET_END_DIAMETER = 5.8
+
+SOCKET_ENTRY_CHAMFER = 0.4
+
+# Internal spline ribs
+SPLINE_COUNT = 7
+
+SPLINE_RIB_HEIGHT = 0.25
+SPLINE_RIB_WIDTH = 0.20
+SPLINE_CLEARANCE = 0.10
+
+# Appearance
+KNOB_COLOR = (0.65, 0.85, 0.95)
+KNOB_TRANSPARENCY = 45
+
+# Export
+EXPORT_STL = False
+
+OUTPUT_DIR = os.path.join(
+    os.path.expanduser("~"),
+    "FocusWheel_EncoderKnob_V4"
+)
+
+
+# ======================== VALIDATION ========================
+
+if KNOB_DIAMETER <= 0 or KNOB_HEIGHT <= 0:
+    raise ValueError("Invalid knob dimensions.")
+
+if TOP_THICKNESS <= 0 or SIDE_WALL <= 0:
+    raise ValueError("Invalid wall thickness.")
+
+if KNOB_LIFT < 0:
+    raise ValueError("Knob lift cannot be negative.")
+
+if SOCKET_DEPTH <= 0:
+    raise ValueError("Socket depth must be positive.")
+
+if SOCKET_DEPTH >= KNOB_HEIGHT + KNOB_LIFT:
+    raise ValueError("Socket depth exceeds available hub length.")
+
+if SOCKET_DEPTH < KNOB_LIFT:
+    raise ValueError("Socket does not reach the knob body.")
+
+if SOCKET_DEPTH > KNOB_HEIGHT + KNOB_LIFT - TOP_THICKNESS:
+    raise ValueError("Socket would penetrate the top.")
+
+if SPLINE_COUNT < 1:
+    raise ValueError("Spline count must be positive.")
+
+if HUB_DIAMETER <= SOCKET_ENTRANCE_DIAMETER:
+    raise ValueError("Hub diameter is too small.")
+
+
+# ======================== DERIVED VALUES ====================
+
+R = KNOB_DIAMETER / 2.0
+
+HUB_R = HUB_DIAMETER / 2.0
+
+CAVITY_R = R - SIDE_WALL
+
+HUB_BOTTOM_Z = -KNOB_LIFT
+
+HUB_HEIGHT = KNOB_HEIGHT + KNOB_LIFT
+
+SOCKET_R = SOCKET_ENTRANCE_DIAMETER / 2.0
+
+if HUB_R >= CAVITY_R:
+    raise ValueError("Hub overlaps outer wall.")
+
+if HUB_R <= SOCKET_R:
+    raise ValueError("Insufficient hub material.")
+
+if SPLINE_RIB_HEIGHT <= 0:
+    raise ValueError("Invalid spline rib height.")
+
+if SPLINE_RIB_WIDTH <= 0:
+    raise ValueError("Invalid spline rib width.")
+
+
+# ======================== DOCUMENT ===========================
+
+try:
+    if App.ActiveDocument:
+        App.closeDocument(App.ActiveDocument.Name)
+except Exception:
+    pass
+
+doc = App.newDocument("FocusWheel_EncoderKnob_V4")
+
+
+# ============================================================
+# 1. OUTER KNOB BODY
+# ============================================================
+
+body = Part.makeCylinder(
+    R,
+    KNOB_HEIGHT,
+    Vector(0, 0, 0),
+    Vector(0, 0, 1)
+)
+
+
+# ============================================================
+# 2. HOLLOW UNDERSIDE
+# ============================================================
+
+cavity = Part.makeCylinder(
+    CAVITY_R,
+    KNOB_HEIGHT - TOP_THICKNESS,
+    Vector(0, 0, 0),
+    Vector(0, 0, 1)
+)
+
+body = body.cut(cavity)
+
+
+# ============================================================
+# 3. EXTENDED CENTRAL HUB
+# ============================================================
+
+# The hub starts 4 mm below the knob body.
+# Its upper end reaches the top surface.
+#
+# This creates the elevation without adding a collar
+# above the visible knob.
+
+hub = Part.makeCylinder(
+    HUB_R,
+    HUB_HEIGHT,
+    Vector(0, 0, HUB_BOTTOM_Z),
+    Vector(0, 0, 1)
+)
+
+body = body.fuse(hub)
+
+
+# ============================================================
+# 4. TAPERED SOCKET CUTTER
+# ============================================================
+
+# The socket begins at the bottom of the extended hub.
+# It stops 2 mm below the top surface.
+
+socket_cutter = Part.makeCone(
+    SOCKET_ENTRANCE_DIAMETER / 2.0,
+    SOCKET_END_DIAMETER / 2.0,
+    SOCKET_DEPTH,
+    Vector(0, 0, HUB_BOTTOM_Z),
+    Vector(0, 0, 1)
+)
+
+
+# ============================================================
+# 5. INTERNAL SPLINE RIBS
+# ============================================================
+
+# External shaft grooves require internal knob ribs.
+#
+# These ribs are removed from the socket cutter,
+# leaving matching inward-facing material in the hub.
+
+for i in range(SPLINE_COUNT):
+
+    angle_deg = (
+        i * 360.0 / SPLINE_COUNT
+    )
+
+    rib = Part.makeBox(
+        SPLINE_RIB_HEIGHT + SPLINE_CLEARANCE,
+        SPLINE_RIB_WIDTH,
+        SOCKET_DEPTH,
+        Vector(
+            SOCKET_R - SPLINE_RIB_HEIGHT,
+            -SPLINE_RIB_WIDTH / 2.0,
+            HUB_BOTTOM_Z
+        )
+    )
+
+    rib.rotate(
+        Vector(0, 0, 0),
+        Vector(0, 0, 1),
+        angle_deg
+    )
+
+    socket_cutter = socket_cutter.cut(rib)
+
+
+# ============================================================
+# 6. CUT SOCKET
+# ============================================================
+
+body = body.cut(socket_cutter)
+
+
+# ============================================================
+# 7. SOCKET ENTRY CHAMFER
+# ============================================================
+
+if SOCKET_ENTRY_CHAMFER > 0:
+
+    entry = Part.makeCone(
+        SOCKET_ENTRANCE_DIAMETER / 2.0
+        + SOCKET_ENTRY_CHAMFER,
+
+        SOCKET_ENTRANCE_DIAMETER / 2.0,
+
+        SOCKET_ENTRY_CHAMFER,
+
+        Vector(0, 0, HUB_BOTTOM_Z),
+        Vector(0, 0, 1)
+    )
+
+    body = body.cut(entry)
+
+
+# ============================================================
+# 8. TOP EDGE FILLET
+# ============================================================
+
+if TOP_EDGE_RADIUS > 0:
+
+    top_edges = []
+
+    for edge in body.Edges:
+
+        bb = edge.BoundBox
+
+        if (
+            abs(bb.ZMin - KNOB_HEIGHT) < 0.01
+            and abs(bb.ZMax - KNOB_HEIGHT) < 0.01
+            and bb.XLength > KNOB_DIAMETER * 0.95
+        ):
+
+            top_edges.append(edge)
+
+    if top_edges:
+
+        try:
+            body = body.makeFillet(
+                TOP_EDGE_RADIUS,
+                top_edges
+            )
+
+        except Exception:
+            print("Top edge fillet skipped.")
+
+
+# ============================================================
+# 9. FINAL CLEANUP
+# ============================================================
+
+body = body.removeSplitter()
+
+if not body.isValid():
+    raise RuntimeError("Invalid knob geometry.")
+
+if len(body.Solids) != 1:
+    raise RuntimeError(
+        "Expected exactly one printable solid."
+    )
+
+
+# ============================================================
+# 10. CREATE FREECAD OBJECT
+# ============================================================
+
+knob = doc.addObject(
+    "PartDesign::Feature",
+    "EncoderKnob"
+)
+
+knob.Label = "Focus Wheel — Translucent Encoder Knob V4"
+
+knob.Shape = body
+
+knob.ViewObject.ShapeColor = KNOB_COLOR
+knob.ViewObject.LineColor = (0.15, 0.15, 0.15)
+knob.ViewObject.Transparency = KNOB_TRANSPARENCY
+knob.ViewObject.DisplayMode = "Flat Lines"
+
+
+# ============================================================
+# 11. PARAMETER REFERENCE OBJECT
+# ============================================================
+
+params = doc.addObject(
+    "App::FeaturePython",
+    "KnobParameters"
+)
+
+params.Label = "Knob design parameters"
+
+for name, value in [
+
+    ("KnobDiameter", KNOB_DIAMETER),
+    ("KnobHeight", KNOB_HEIGHT),
+    ("TopThickness", TOP_THICKNESS),
+    ("SideWall", SIDE_WALL),
+
+    ("KnobLift", KNOB_LIFT),
+    ("HubDiameter", HUB_DIAMETER),
+
+    ("SocketDepth", SOCKET_DEPTH),
+    ("SocketEntranceDiameter", SOCKET_ENTRANCE_DIAMETER),
+    ("SocketEndDiameter", SOCKET_END_DIAMETER),
+
+    ("SplineCount", SPLINE_COUNT),
+    ("SplineRibHeight", SPLINE_RIB_HEIGHT),
+    ("SplineRibWidth", SPLINE_RIB_WIDTH),
+
+]:
+
+    prop_type = (
+        "App::PropertyInteger"
+        if name == "SplineCount"
+        else "App::PropertyLength"
+    )
+
+    params.addProperty(
+        prop_type,
+        name,
+        "Dimensions"
+    )
+
+    setattr(params, name, value)
+
+params.ViewObject.Visibility = False
+
+
+# ============================================================
+# 12. OPTIONAL STL EXPORT
+# ============================================================
+
+if EXPORT_STL:
+
+    if not os.path.exists(OUTPUT_DIR):
+        os.makedirs(OUTPUT_DIR)
+
+    output_file = os.path.join(
+        OUTPUT_DIR,
+        "FocusWheel_EncoderKnob_V4.stl"
+    )
+
+    Part.export(
+        [knob],
+        output_file
+    )
+
+    print("STL exported:", output_file)
+
+
+# ============================================================
+# 13. VIEW
+# ============================================================
+
+doc.recompute()
+
+Gui.activeDocument().activeView().viewAxonometric()
+Gui.activeDocument().activeView().fitAll()
+
+
+# ============================================================
+# 14. REPORT
+# ============================================================
+
+print("")
+print("==========================================")
+print("FOCUS WHEEL ENCODER KNOB V4")
+print("==========================================")
+
+print("Knob diameter:", KNOB_DIAMETER, "mm")
+print("Knob height:", KNOB_HEIGHT, "mm")
+print("Knob lift:", KNOB_LIFT, "mm")
+print("Hub total length:", HUB_HEIGHT, "mm")
+
+print("Socket depth:", SOCKET_DEPTH, "mm")
+print("Socket entrance:", SOCKET_ENTRANCE_DIAMETER, "mm")
+print("Socket end:", SOCKET_END_DIAMETER, "mm")
+
+print("Spline count:", SPLINE_COUNT)
+print("Spline rib height:", SPLINE_RIB_HEIGHT, "mm")
+print("Spline rib width:", SPLINE_RIB_WIDTH, "mm")
+
+print("------------------------------------------")
+print("One printable solid created.")
+print("==========================================")
