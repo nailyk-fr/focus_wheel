@@ -3,7 +3,7 @@
 #include <Adafruit_ST7735.h>
 #include <Adafruit_NeoPixel.h>
 
-// FOCUS WHEEL v2.1 - ESP32-WROOM-32 / FW2 key-value protocol
+// FOCUS WHEEL v2.3 - ESP32-WROOM-32 / FW2 key-value protocol
 // Preserves the established GPIO map, encoder direction and display init.
 
 #define TFT_CS 13
@@ -36,10 +36,8 @@ int cpuTemp = -1, gpuTemp = -1, gpuMemUsed = -1, gpuMemTotal = -1;
 bool volumeValid = false;
 String currentArtist, currentTrack, playbackStatus = "STOPPED";
 uint8_t cpuHistory[60] = {0}, gpuHistory[60] = {0};
-bool displayDirty = true, pcConnected = false;
+bool displayDirty = true;
 bool dashboardInitialized = false;
-unsigned long lastPCMessage = 0;
-const unsigned long connectionTimeout = 3500;
 
 int hexValue(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -222,8 +220,6 @@ void processPCMessage(const String &message) {
     pos = next + 1;
   }
 
-  lastPCMessage = millis();
-  if (!pcConnected) pcConnected = true;
   if (volume != oldVolume || volumeValid != oldValid) updateLEDs();
   if (volume != oldVolume || volumeValid != oldValid || playbackStatus != oldStatus ||
       currentArtist != oldArtist || currentTrack != oldTrack || cpuUsage != oldCpu ||
@@ -246,18 +242,6 @@ void readPCSerial() {
       else { incoming = ""; rxOverflow = true; }
     }
   }
-}
-
-// Compact PC/USB-link indicator. Green means recent serial telemetry;
-// red means the companion has stopped sending frames or is disconnected.
-void drawConnectionIcon(int x, int y) {
-  uint16_t colour = pcConnected ? ST77XX_GREEN : ST77XX_RED;
-  tft.drawRect(x, y, 12, 8, colour);       // monitor
-  tft.drawFastHLine(x + 4, y + 9, 4, colour);
-  tft.drawFastVLine(x + 5, y + 8, 2, colour);
-  tft.drawFastHLine(x + 2, y + 11, 8, colour);
-  tft.drawCircle(x + 17, y + 5, 3, colour); // link state
-  tft.fillCircle(x + 17, y + 5, 1, colour);
 }
 
 void drawPlaybackIcon(int x, int y) {
@@ -322,79 +306,211 @@ void drawHistory(const uint8_t *data, int x, int y, int w, int h, uint16_t lowCo
   }
 }
 
+void drawTrackLine(int x, int y, String value, uint16_t colour) {
+  tft.setTextColor(colour);
+  tft.setCursor(x, y);
+
+  // 21 characters fit in the available 127-pixel area.
+  if (value.length() > 21) value = value.substring(0, 21);
+
+  tft.print(value);
+}
+
 void drawDashboard() {
-  // Draw the fixed dashboard layout only once. Subsequent refreshes touch
-  // only dynamic fields/graphs, avoiding a full-screen flash every packet.
   tft.setTextWrap(false);
   tft.setTextSize(1);
 
   if (!dashboardInitialized) {
     tft.fillScreen(ST77XX_BLACK);
 
-    // Keep the header clean: connection and playback are icon-only.
+    // Header separator.
     tft.drawFastHLine(4, 14, 152, 0x4208);
 
-    tft.setTextColor(ST77XX_WHITE); tft.setCursor(4, 44); tft.print("VOL");
-    tft.drawFastHLine(4, 57, 152, 0x4208);
+    // Track information separator.
+    // Starts to the right of the memory column.
+    tft.drawFastHLine(29, 44, 127, 0x4208);
 
-    tft.setTextColor(ST77XX_WHITE); tft.setCursor(4, 61); tft.print("MEM");
-    tft.setTextColor(ST77XX_GREEN); tft.setCursor(42, 61); tft.print("CPU");
-    tft.setTextColor(ST77XX_CYAN); tft.setCursor(42, 94); tft.print("GPU");
+    // CPU and GPU labels.
+    tft.setTextColor(ST77XX_GREEN);
+    tft.setCursor(29, 48);
+    tft.print("CPU");
+
+    tft.setTextColor(ST77XX_CYAN);
+    tft.setCursor(29, 89);
+    tft.print("GPU");
 
     dashboardInitialized = true;
   }
 
-  // Header: icon-only PC connection state and playback state.
-  tft.fillRect(3, 0, 23, 14, ST77XX_BLACK);
-  drawConnectionIcon(4, 1);
+  // ==========================================
+  // HEADER: VOLUME AND PLAYBACK
+  // ==========================================
+
+  tft.fillRect(3, 0, 139, 14, ST77XX_BLACK);
+
+  tft.setTextSize(1);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setCursor(4, 3);
+  tft.print("VOL ");
+
+  tft.setTextColor(ST77XX_GREEN);
+
+  if (volumeValid) {
+    tft.print(volume);
+    tft.print('%');
+  } else {
+    tft.print("--%");
+  }
+
+  drawBar(58, 4, 82, 7,
+          volumeValid ? volume : -1,
+          ST77XX_GREEN);
+
   tft.fillRect(146, 0, 12, 14, ST77XX_BLACK);
   drawPlaybackIcon(148, 2);
 
-  // Media metadata: clear only the text rows, not the whole display.
-  tft.fillRect(4, 17, 152, 11, ST77XX_BLACK);
-  tft.setTextColor(ST77XX_WHITE); tft.setCursor(4, 18);
-  if (currentTrack.length()) tft.print(currentTrack.substring(0, 25));
-  else tft.print("No media detected");
 
-  tft.fillRect(4, 29, 152, 11, ST77XX_BLACK);
-  tft.setTextColor(0x9CF3); tft.setCursor(4, 30);
-  if (currentArtist.length()) tft.print(currentArtist.substring(0, 25));
-  else tft.print("Unknown artist");
+  // ==========================================
+  // LEFT COLUMN: FULL-HEIGHT MEMORY METER
+  // ==========================================
 
-  // Volume value and bar.
-  tft.fillRect(29, 40, 49, 18, ST77XX_BLACK);
-  tft.setTextSize(2); tft.setTextColor(ST77XX_GREEN); tft.setCursor(29, 41);
-  if (volumeValid) { tft.print(volume); tft.print('%'); }
-  else tft.print("--%");
-  tft.setTextSize(1);
-  drawBar(82, 43, 74, 10, volumeValid ? volume : -1, ST77XX_GREEN);
+  // Clear the memory column.
+  tft.fillRect(2, 16, 22, 108, ST77XX_BLACK);
 
-  // Memory value and bar.
-  tft.fillRect(4, 72, 32, 11, ST77XX_BLACK);
-  tft.setTextColor(ST77XX_BLUE); tft.setCursor(4, 73);
-  if (memoryUsage >= 0) { tft.print(memoryUsage); tft.print('%'); }
-  else tft.print("--%");
-  drawVerticalBar(4, 85, 31, 35, memoryUsage, ST77XX_BLUE);
+  // Memory percentage.
+  tft.setTextColor(ST77XX_BLUE);
+  tft.setCursor(2, 17);
 
-  // CPU and GPU readings. Clear fixed-width value cells to remove stale digits.
-  tft.fillRect(65, 60, 39, 11, ST77XX_BLACK);
-  tft.setTextColor(ST77XX_WHITE); tft.setCursor(65, 61);
-  if (cpuUsage >= 0) { tft.print(cpuUsage); tft.print('%'); } else tft.print("--%");
-  tft.fillRect(112, 60, 44, 11, ST77XX_BLACK);
-  tft.setTextColor(ST77XX_YELLOW); tft.setCursor(112, 61);
-  if (cpuTemp >= 0) { tft.print(cpuTemp); tft.print((char)247); tft.print('C'); }
-  else tft.print("--C");
-  drawHistory(cpuHistory, 42, 72, 114, 18, ST77XX_GREEN);
+  if (memoryUsage >= 0) {
+    tft.print(memoryUsage);
+    tft.print('%');
+  } else {
+    tft.print("--%");
+  }
 
-  tft.fillRect(65, 93, 39, 11, ST77XX_BLACK);
-  tft.setTextColor(ST77XX_WHITE); tft.setCursor(65, 94);
-  if (gpuUsage >= 0) { tft.print(gpuUsage); tft.print('%'); } else tft.print("--%");
-  tft.fillRect(112, 93, 44, 11, ST77XX_BLACK);
-  tft.setTextColor(ST77XX_YELLOW); tft.setCursor(112, 94);
-  if (gpuTemp >= 0) { tft.print(gpuTemp); tft.print((char)247); tft.print('C'); }
-  else tft.print("--C");
-  drawHistory(gpuHistory, 42, 105, 114, 18, ST77XX_CYAN);
+  // Vertical memory bar.
+  // Extends alongside track, CPU and GPU sections.
+  drawVerticalBar(4, 29, 18, 94,
+                  memoryUsage,
+                  ST77XX_BLUE);
+
+
+  // ==========================================
+  // TRACK INFORMATION: TITLE AND ARTIST
+  // ==========================================
+
+  tft.fillRect(29, 17, 127, 26, ST77XX_BLACK);
+
+  if (currentArtist.length() > 0) {
+
+    // Artist and title both provided:
+    // Title on first line, artist on second line.
+
+    drawTrackLine(29, 18, currentTrack, ST77XX_WHITE);
+    drawTrackLine(29, 30, currentArtist, 0x9CF3);
+
+  } else if (currentTrack.length() > 0) {
+
+    // Artist missing:
+    // Use both lines for the title.
+
+    String line1 = currentTrack;
+    String line2 = "";
+
+    if (line1.length() > 21) {
+      int splitAt = line1.lastIndexOf(' ', 21);
+
+      if (splitAt < 1) {
+        splitAt = line1.indexOf(' ', 21);
+      }
+
+      if (splitAt > 0) {
+        line2 = line1.substring(splitAt + 1);
+        line1 = line1.substring(0, splitAt);
+      } else {
+        line1 = line1.substring(0, 21);
+      }
+    }
+
+    drawTrackLine(29, 18, line1, ST77XX_WHITE);
+    drawTrackLine(29, 30, line2, ST77XX_WHITE);
+
+  } else {
+
+    // No media information available.
+
+    drawTrackLine(29, 18, "No media detected", ST77XX_WHITE);
+  }
+
+
+  // ==========================================
+  // CPU: USAGE, TEMPERATURE AND HISTORY
+  // ==========================================
+
+  tft.fillRect(52, 47, 44, 11, ST77XX_BLACK);
+
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setCursor(52, 48);
+
+  if (cpuUsage >= 0) {
+    tft.print(cpuUsage);
+    tft.print('%');
+  } else {
+    tft.print("--%");
+  }
+
+  tft.fillRect(112, 47, 44, 11, ST77XX_BLACK);
+
+  tft.setTextColor(ST77XX_YELLOW);
+  tft.setCursor(112, 48);
+
+  if (cpuTemp >= 0) {
+    tft.print(cpuTemp);
+    tft.print((char)247);
+    tft.print('C');
+  } else {
+    tft.print("--C");
+  }
+
+  // CPU history chart.
+  drawHistory(cpuHistory, 29, 60, 127, 25,
+              ST77XX_GREEN);
+
+
+  // ==========================================
+  // GPU: USAGE, TEMPERATURE AND HISTORY
+  // ==========================================
+
+  tft.fillRect(52, 88, 44, 11, ST77XX_BLACK);
+
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setCursor(52, 89);
+
+  if (gpuUsage >= 0) {
+    tft.print(gpuUsage);
+    tft.print('%');
+  } else {
+    tft.print("--%");
+  }
+
+  tft.fillRect(112, 88, 44, 11, ST77XX_BLACK);
+
+  tft.setTextColor(ST77XX_YELLOW);
+  tft.setCursor(112, 89);
+
+  if (gpuTemp >= 0) {
+    tft.print(gpuTemp);
+    tft.print((char)247);
+    tft.print('C');
+  } else {
+    tft.print("--C");
+  }
+
+  // GPU history chart.
+  drawHistory(gpuHistory, 29, 101, 127, 22,
+              ST77XX_CYAN);
 }
+
 
 void setup() {
   Serial.begin(115200);
@@ -414,8 +530,5 @@ void loop() {
   readEncoder();
   readButton();
   servicePartyMode();
-  if (pcConnected && millis() - lastPCMessage > connectionTimeout) {
-    pcConnected = false; displayDirty = true; updateLEDs();
-  }
   if (displayDirty) { drawDashboard(); displayDirty = false; }
 }
