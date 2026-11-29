@@ -22,7 +22,7 @@ UPDATE_INTERVAL = 0.3          # sensor/UI update cadence
 HISTORY_INTERVAL = 1.0         # one graph sample per second
 HISTORY_SECONDS = 60
 MAX_VOLUME = 100
-MAX_MESSAGE = 512
+MAX_MESSAGE = 768
 FIELD_SEPARATOR = b"\x1c"
 MESSAGE_END = b"\x1d"
 
@@ -80,35 +80,108 @@ def set_volume(change, radio7_ducking=None):
     print(f"[VOLUME] {current}% -> {get_volume()}%")
 
 
+
+def pactl_list_short(kind):
+    """Return pactl short-list output, or None on command failure."""
+    return command(["pactl", "list", "short", kind])
+
+def get_sink_volume(sink_name):
+    """Read a sink volume by its current dynamic sink name."""
+    result = command(["pactl", "get-sink-volume", sink_name])
+    match = re.search(r"([0-9]{1,3})%", result or "")
+    return max(0, min(100, int(match.group(1)))) if match else None
+
+def get_secondary_output_volume():
+    """Find one active non-default sink receiving playback and return its volume.
+
+    Selection is deterministic: the lexicographically smallest sink name among
+    active non-default routed sinks. IDs are discovered fresh each call.
+    Returns None if successfully queried and no secondary playback is active;
+    returns (None, None) when discovery failed so callers can retain cache.
+    """
+    default_name = command(["pactl", "get-default-sink"])
+    sinks_text = pactl_list_short("sinks")
+    inputs_text = pactl_list_short("sink-inputs")
+    if default_name is None or sinks_text is None or inputs_text is None:
+        return (None, None)
+
+    sink_names = {}
+    for line in sinks_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            sink_names[parts[0]] = parts[1]
+
+    routed_names = set()
+    for line in inputs_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] in sink_names:
+            routed_names.add(sink_names[parts[1]])
+
+    candidates = sorted(name for name in routed_names if name != default_name)
+    if not candidates:
+        return ("", None)
+
+    selected = candidates[0]
+    return (selected, get_sink_volume(selected))
+
 def get_players():
     result = command(["playerctl", "-l"])
     return result.splitlines() if result else []
 
 
 def get_player_info():
+    """Select usable metadata from all active MPRIS players, not just the first.
+
+
+    Prefer playing players with real metadata; fall back to paused metadata only
+    when nothing playing exposes usable information. For active players with no
+    title, use a stream host or a generic audio-playing label so the TFT does not
+    incorrectly report that no media is playing.
+    """
     players = get_players()
+    candidates = []
     for wanted in ("Playing", "Paused"):
         for player in players:
             status = command(["playerctl", "--player", player, "status"])
             if status != wanted:
                 continue
-
             artist = command(["playerctl", "--player", player, "metadata", "artist"]) or ""
             title = command(["playerctl", "--player", player, "metadata", "title"]) or ""
-
-            # mpv can expose the playlist/stream filename as xesam:title when
-            # the radio stream supplies no ICY StreamTitle metadata. Never
-            # present "playlist.m3u8" as though it were the song title.
-            if player.split(".", 1)[0] == "mpv" and is_generic_stream_title(title):
-                stream_url = command(["playerctl", "--player", player, "metadata", "xesam:url"]) or ""
-                host = urlparse(stream_url).hostname if stream_url else None
-                title = f"Live stream: {host}" if host else "Live stream"
-                artist = ""
-
             stream_url = command(["playerctl", "--player", player, "metadata", "xesam:url"]) or ""
-            return player, wanted.upper(), artist, title, stream_url
-    return None, "STOPPED", "", "", ""
 
+            if player.split(".", 1)[0] == "mpv" and is_generic_stream_title(title):
+                title = ""
+                artist = ""
+            if is_generic_stream_title(title):
+                title = ""
+
+            host = urlparse(stream_url).hostname if stream_url else None
+            if not title and host:
+                title = f"Live stream: {host}"
+            elif not title and wanted == "Playing":
+                title = "Audio playing"
+
+            # Score real track metadata above generic stream/player labels.
+            score = (4 if wanted == "Playing" else 0) + (2 if artist.strip() else 0)
+            score += 2 if title and title != "Audio playing" and not title.startswith("Live stream:") else 0
+            score += 1 if title else 0
+            candidates.append((score, player, wanted.upper(), artist, title, stream_url))
+
+        # If any candidate has real track info while Playing, don't consider
+        # paused players for display selection.
+        if wanted == "Playing" and candidates:
+            playing_with_metadata = any(
+                c[2] == "PLAYING" and c[4] and c[4] != "Audio playing"
+                and not c[4].startswith("Live stream:") for c in candidates
+            )
+            if playing_with_metadata:
+                break
+
+    if not candidates:
+        return None, "STOPPED", "", "", ""
+    selected = max(candidates, key=lambda c: c[0])
+    _, player, status, artist, title, stream_url = selected
+    return player, status, artist, title, stream_url
 
 def is_generic_stream_title(title):
     """Return true for transport/playlist names, not real track metadata."""
@@ -454,11 +527,14 @@ def compact_text(value, max_encoded=48):
     return value
 
 
-def send_state(ser, volume, media, telemetry, history_cpu, history_gpu):
+def send_state(ser, volume, normal_volume, secondary_volume, media, telemetry, history_cpu, history_gpu):
     fields = [("type", "STATE")]
     player, status, artist, title, stream_url = media
     if volume is not None:
         fields.append(("volume", volume))
+    if normal_volume is not None:
+        fields.append(("normalvolume", normal_volume))
+    fields.append(("secondaryvol", secondary_volume if secondary_volume is not None else -1))
     fields.extend([
         ("status", status), ("artist", compact_text(artist)), ("title", compact_text(title)),
         ("cpu", telemetry["cpu"] if telemetry["cpu"] is not None else -1),
@@ -558,6 +634,9 @@ def main():
             last_cpu_poll = 0.0
             last_media_poll = 0.0
             cached_volume = None
+            cached_normal_volume = None
+            cached_secondary_volume = None
+            last_secondary_poll = 0.0
             cached_media = (None, "STOPPED", "", "", "")
             radio7 = Radio7Metadata()
             radio7_ducking = Radio7SilenceController()
@@ -570,7 +649,18 @@ def main():
                     telemetry["cpu"] = cpu_percent(state)
                     telemetry["memory"] = memory_percent()
                     cached_volume = get_volume()
+                    cached_normal_volume = (radio7_ducking.normal_volume
+                        if radio7_ducking.ducked else cached_volume)
                     last_cpu_poll = now
+                # Route discovery is slower than the UI loop and uses current IDs.
+                if now - last_secondary_poll >= 1.0:
+                    sink_name, sink_volume = get_secondary_output_volume()
+                    # (None, None) means a transient query failure; retain cache.
+                    if sink_name and sink_volume is not None:
+                        cached_secondary_volume = sink_volume
+                    elif sink_name == "":
+                        cached_secondary_volume = None
+                    last_secondary_poll = now
                 if now - last_media_poll >= 1.0:
                     cached_media = get_player_info()
                     last_media_poll = now
@@ -615,7 +705,8 @@ def main():
                     last_history = now
                 if now - last_send >= UPDATE_INTERVAL:
                     volume, status, artist, title = send_state(
-                        ser, cached_volume, cached_media, telemetry, history_cpu, history_gpu
+                        ser, cached_volume, cached_normal_volume, cached_secondary_volume,
+                        cached_media, telemetry, history_cpu, history_gpu
                     )
                     print(f"[STATUS] {volume if volume is not None else '--'}% | {status} | "
                           f"CPU {telemetry['cpu'] if telemetry['cpu'] is not None else '--'}% | "
