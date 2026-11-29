@@ -30,9 +30,16 @@ MESSAGE_END = b"\x1d"
 RADIO7_STREAM_HOST = "hls-01-regions.emgsound.ru"
 RADIO7_STREAM_PATH = "/13_msk/"
 RADIO7_WS_URL = "wss://meta.hostingradio.ru/emg/ws?format=native"
-RADIO7_SILENCE_DELAY_SECONDS = 8  # tune this; 0 means mute as soon as current is empty
-RADIO7_WS_STALE_SECONDS = 15      # do not mute based on stale/disconnected metadata
+RADIO7_SILENCE_DELAY_SECONDS = 4
+
+# During advertisements, use 20% of the normal volume.
+# 100 = no reduction, 20 = very quiet, 0 = silence.
+RADIO7_DUCK_LEVEL_PERCENT = 50
+
+RADIO7_WS_STALE_SECONDS = 15
 RADIO7_RECONNECT_SECONDS = 5
+
+
 
 
 def command(args, timeout=2.0):
@@ -49,15 +56,27 @@ def get_volume():
     return max(0, min(100, round(float(match.group(1)) * 100))) if match else None
 
 
-def set_volume(change):
+def set_volume(change, radio7_ducking=None):
+    # During ducking, modify the remembered normal volume,
+    # not the temporarily reduced system volume.
+    if radio7_ducking and radio7_ducking.ducked:
+        radio7_ducking.adjust(change)
+        return
+
     current = get_volume()
     if current is None:
         print("[VOLUME] Cannot read PipeWire volume")
         return
+
     target = max(0, min(MAX_VOLUME, current + change))
-    if command(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{target / 100:.2f}"]) is None:
+
+    if command([
+        "wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@",
+        f"{target / 100:.2f}"
+    ]) is None:
         print("[VOLUME] PipeWire command failed")
         return
+
     print(f"[VOLUME] {current}% -> {get_volume()}%")
 
 
@@ -220,55 +239,118 @@ class Radio7Metadata:
 
 
 class Radio7SilenceController:
-    """Mute non-music intervals without changing the user's volume setting."""
+    """Temporarily reduce volume during Radio 7 non-music intervals."""
+
     def __init__(self):
         self.empty_since = None
-        self.suppressed = False
-        self.previous_mute = None
+        self.ducked = False
+        self.normal_volume = None
+
+    def _apply_volume(self, value):
+        value = max(0, min(MAX_VOLUME, value))
+
+        result = command([
+            "wpctl",
+            "set-volume",
+            "@DEFAULT_AUDIO_SINK@",
+            f"{value / 100:.2f}"
+        ])
+
+        if result is None:
+            print("[RADIO7] Could not change PipeWire volume")
+            return False
+
+        return True
+
+    def _duck(self):
+        if self.ducked:
+            return
+
+        current = get_volume()
+
+        if current is None:
+            print("[RADIO7] Cannot read volume; skipping ducking")
+            return
+
+        # Remember the actual normal volume.
+        self.normal_volume = current
+
+        reduced = round(
+            self.normal_volume * RADIO7_DUCK_LEVEL_PERCENT / 100
+        )
+
+        if self._apply_volume(reduced):
+            self.ducked = True
+            print(
+                f"[RADIO7] Volume ducked: "
+                f"{self.normal_volume}% -> {reduced}%"
+            )
+
+    def adjust(self, change):
+        """Adjust remembered normal volume while ducking is active."""
+
+        if not self.ducked or self.normal_volume is None:
+            return
+
+        self.normal_volume = max(
+            0, min(MAX_VOLUME, self.normal_volume + change)
+        )
+
+        reduced = round(
+            self.normal_volume * RADIO7_DUCK_LEVEL_PERCENT / 100
+        )
+
+        self._apply_volume(reduced)
+
+        print(
+            f"[RADIO7] Temporary volume: {reduced}% | "
+            f"Remembered normal volume: {self.normal_volume}%"
+        )
+
+    def _restore(self):
+        if not self.ducked:
+            return
+
+        if self._apply_volume(self.normal_volume):
+            print(
+                f"[RADIO7] Music restored: "
+                f"volume back to {self.normal_volume}%"
+            )
+
+            self.ducked = False
+            self.normal_volume = None
 
     def update(self, active, metadata, now=None):
         now = time.monotonic() if now is None else now
         current, age, connected = metadata
 
-        # If Radio 7 is no longer the active playing source, restore audio.
+        # Radio 7 is no longer the active playing source.
         if not active:
             self._restore()
             self.empty_since = None
             return
 
-        # Never make a mute decision from stale metadata or a failed socket.
-        if not connected or age is None:
+        # Never make decisions using stale metadata.
+        if not connected or age is None or age > RADIO7_WS_STALE_SECONDS:
             self._restore()
             self.empty_since = None
             return
 
+        # Music or track metadata is available.
         if current:
             self.empty_since = None
             self._restore()
             return
 
+        # No current track: potentially an advertisement or news.
         if self.empty_since is None:
             self.empty_since = now
-        if not self.suppressed and now - self.empty_since >= RADIO7_SILENCE_DELAY_SECONDS:
-            current_mute = sink_is_muted()
-            if current_mute is None:
-                return
-            self.previous_mute = current_mute
-            if not current_mute and set_sink_muted(True):
-                self.suppressed = True
-                print("[RADIO7] No current track (ad/news); audio muted")
-            elif current_mute:
-                # Respect a mute that was already active before suppression.
-                self.suppressed = True
-                print("[RADIO7] No current track; sink was already muted")
 
-    def _restore(self):
-        if self.suppressed:
-            if self.previous_mute is False:
-                set_sink_muted(False)
-                print("[RADIO7] Track metadata restored; audio unmuted")
-            self.suppressed = False
-            self.previous_mute = None
+        if (
+            not self.ducked
+            and now - self.empty_since >= RADIO7_SILENCE_DELAY_SECONDS
+        ):
+            self._duck()
 
 
 def cpu_percent(state):
@@ -408,7 +490,7 @@ def decode_message(message):
     return fields
 
 
-def handle_message(message):
+def handle_message(message, radio7_ducking=None):
     fields = decode_message(message)
     if not fields or fields.get("type") != "COMMAND":
         return
@@ -417,18 +499,18 @@ def handle_message(message):
         try:
             delta = int(fields.get("delta", ""))
             if delta in (-2, 2):
-                set_volume(delta)
+                set_volume(delta, radio7_ducking)
         except ValueError:
             print("[ERROR] Invalid volume command")
     elif action == "playpause":
         toggle_playback()
 
 
-def read_serial(ser, buffer):
+def read_serial(ser, buffer, radio7_ducking=None):
     for byte in ser.read(max(1, ser.in_waiting)):
         if byte == MESSAGE_END[0]:
             if not buffer["overflow"] and buffer["data"]:
-                handle_message(bytes(buffer["data"]))
+                handle_message(bytes(buffer["data"]), radio7_ducking)
             buffer["data"].clear()
             buffer["overflow"] = False
         elif byte not in (10, 13) and not buffer["overflow"]:
@@ -478,11 +560,11 @@ def main():
             cached_volume = None
             cached_media = (None, "STOPPED", "", "", "")
             radio7 = Radio7Metadata()
-            radio7_mute = Radio7SilenceController()
+            radio7_ducking = Radio7SilenceController()
             telemetry = {"cpu": None, "cputemp": None, "gpu": None, "gputemp": None,
                          "memory": None, "gpumem": None, "gpumemtotal": None}
             while True:
-                read_serial(ser, rx)
+                read_serial(ser, rx, radio7_ducking)
                 now = time.monotonic()
                 if now - last_cpu_poll >= UPDATE_INTERVAL:
                     telemetry["cpu"] = cpu_percent(state)
@@ -513,9 +595,9 @@ def main():
                                 stream_url
                             )
                 
-                    radio7_mute.update(True, metadata)
+                    radio7_ducking.update(True, metadata)
                 else:
-                    radio7_mute.update(False, radio7.snapshot())
+                    radio7_ducking.update(False, radio7.snapshot())
                 # nvidia-smi and sensors are comparatively expensive; poll at 1 Hz,
                 # while the main telemetry/serial cadence remains 300 ms.
                 if now - last_gpu_poll >= 1.0:
