@@ -58,7 +58,7 @@ Adafruit_NeoPixel leds(
 
 #define FIELD_SEPARATOR 0x1C
 #define MESSAGE_END     0x1D
-#define MAX_MESSAGE     512
+#define MAX_MESSAGE     768
 
 String incoming;
 bool rxOverflow = false;
@@ -69,6 +69,8 @@ bool rxOverflow = false;
 // ============================================================
 
 int volume = 0;
+int normalVolume = -1;
+int secondaryVolume = -1;
 
 int cpuUsage = -1;
 int gpuUsage = -1;
@@ -401,6 +403,17 @@ void processField(const String &field) {
       dirtyHeader = true;
       updateLEDs();
     }
+  }
+
+  else if (key == "normalvolume") {
+    int v = constrain(value.toInt(), 0, 100);
+    if (normalVolume != v) { normalVolume = v; dirtyHeader = true; }
+  }
+
+  else if (key == "secondaryvol") {
+    int v = value.toInt();
+    if (v < 0) v = -1; else v = constrain(v, 0, 100);
+    if (secondaryVolume != v) { secondaryVolume = v; dirtyHeader = true; }
   }
 
   else if (key == "status") {
@@ -757,29 +770,39 @@ void initializeDashboardLayout() {
 // 12. DISPLAY SECTION: HEADER
 // ============================================================
 
+void drawMainDuckingOverlay(int bx, int by, int bw, int bh) {
+  if (!volumeValid || normalVolume < 0 || normalVolume == volume) return;
+  const int actualX = bx + 1 + map(volume, 0, 100, 0, bw - 2);
+  const int normalX = bx + 1 + map(normalVolume, 0, 100, 0, bw - 2);
+  const int left = min(actualX, normalX);
+  const int span = abs(normalX - actualX);
+  // Orange highlights the difference between the actual (ducked) level and
+  // remembered normal level. Clamp to the bar's inner area.
+  if (span > 0) tft.fillRect(left, by + 1, span, bh - 2, 0xFD20);
+  tft.drawFastVLine(normalX, by, bh, ST77XX_GREEN);
+}
+
+
 void drawHeader() {
-  tft.fillRect(3, 0, 139, 14, ST77XX_BLACK);
-
+  tft.fillRect(3, 0, 143, 14, ST77XX_BLACK);
   tft.setTextSize(1);
-  tft.setTextColor(ST77XX_WHITE);
-  tft.setCursor(4, 3);
-  tft.print("VOL ");
-
   tft.setTextColor(ST77XX_GREEN);
+  tft.setCursor(3, 3);
+  if (volumeValid) { tft.print(volume); tft.print('%'); }
+  else tft.print("--%");
 
-  if (volumeValid) {
-    tft.print(volume);
-    tft.print('%');
+  if (secondaryVolume >= 0) {
+    // Dual output: default output on top, independent secondary below.
+    const int bx = 31, bw = 112;
+    drawBar(bx, 1, bw, 5, volumeValid ? volume : -1, ST77XX_GREEN);
+    drawMainDuckingOverlay(bx, 1, bw, 5);
+    drawBar(bx, 8, bw, 5, secondaryVolume, 0x07FF); // light cyan
   } else {
-    tft.print("--%");
+    // Single output uses the same ducking visualization as dual output.
+    const int bx = 31, bw = 112;
+    drawBar(bx, 4, bw, 7, volumeValid ? volume : -1, ST77XX_GREEN);
+    drawMainDuckingOverlay(bx, 4, bw, 7);
   }
-
-  drawBar(
-    58, 4, 82, 7,
-    volumeValid ? volume : -1,
-    ST77XX_GREEN
-  );
-
   tft.fillRect(146, 0, 12, 14, ST77XX_BLACK);
   drawPlaybackIcon(148, 2);
 }

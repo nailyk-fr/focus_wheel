@@ -7,6 +7,7 @@ import re
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta
 from collections import deque
 from urllib.parse import quote, unquote, urlparse
 
@@ -22,7 +23,7 @@ UPDATE_INTERVAL = 0.3          # sensor/UI update cadence
 HISTORY_INTERVAL = 1.0         # one graph sample per second
 HISTORY_SECONDS = 60
 MAX_VOLUME = 100
-MAX_MESSAGE = 768
+MAX_MESSAGE = 512
 FIELD_SEPARATOR = b"\x1c"
 MESSAGE_END = b"\x1d"
 
@@ -80,108 +81,35 @@ def set_volume(change, radio7_ducking=None):
     print(f"[VOLUME] {current}% -> {get_volume()}%")
 
 
-
-def pactl_list_short(kind):
-    """Return pactl short-list output, or None on command failure."""
-    return command(["pactl", "list", "short", kind])
-
-def get_sink_volume(sink_name):
-    """Read a sink volume by its current dynamic sink name."""
-    result = command(["pactl", "get-sink-volume", sink_name])
-    match = re.search(r"([0-9]{1,3})%", result or "")
-    return max(0, min(100, int(match.group(1)))) if match else None
-
-def get_secondary_output_volume():
-    """Find one active non-default sink receiving playback and return its volume.
-
-    Selection is deterministic: the lexicographically smallest sink name among
-    active non-default routed sinks. IDs are discovered fresh each call.
-    Returns None if successfully queried and no secondary playback is active;
-    returns (None, None) when discovery failed so callers can retain cache.
-    """
-    default_name = command(["pactl", "get-default-sink"])
-    sinks_text = pactl_list_short("sinks")
-    inputs_text = pactl_list_short("sink-inputs")
-    if default_name is None or sinks_text is None or inputs_text is None:
-        return (None, None)
-
-    sink_names = {}
-    for line in sinks_text.splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            sink_names[parts[0]] = parts[1]
-
-    routed_names = set()
-    for line in inputs_text.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[1] in sink_names:
-            routed_names.add(sink_names[parts[1]])
-
-    candidates = sorted(name for name in routed_names if name != default_name)
-    if not candidates:
-        return ("", None)
-
-    selected = candidates[0]
-    return (selected, get_sink_volume(selected))
-
 def get_players():
     result = command(["playerctl", "-l"])
     return result.splitlines() if result else []
 
 
 def get_player_info():
-    """Select usable metadata from all active MPRIS players, not just the first.
-
-
-    Prefer playing players with real metadata; fall back to paused metadata only
-    when nothing playing exposes usable information. For active players with no
-    title, use a stream host or a generic audio-playing label so the TFT does not
-    incorrectly report that no media is playing.
-    """
     players = get_players()
-    candidates = []
     for wanted in ("Playing", "Paused"):
         for player in players:
             status = command(["playerctl", "--player", player, "status"])
             if status != wanted:
                 continue
+
             artist = command(["playerctl", "--player", player, "metadata", "artist"]) or ""
             title = command(["playerctl", "--player", player, "metadata", "title"]) or ""
-            stream_url = command(["playerctl", "--player", player, "metadata", "xesam:url"]) or ""
 
+            # mpv can expose the playlist/stream filename as xesam:title when
+            # the radio stream supplies no ICY StreamTitle metadata. Never
+            # present "playlist.m3u8" as though it were the song title.
             if player.split(".", 1)[0] == "mpv" and is_generic_stream_title(title):
-                title = ""
+                stream_url = command(["playerctl", "--player", player, "metadata", "xesam:url"]) or ""
+                host = urlparse(stream_url).hostname if stream_url else None
+                title = f"Live stream: {host}" if host else "Live stream"
                 artist = ""
-            if is_generic_stream_title(title):
-                title = ""
 
-            host = urlparse(stream_url).hostname if stream_url else None
-            if not title and host:
-                title = f"Live stream: {host}"
-            elif not title and wanted == "Playing":
-                title = "Audio playing"
+            stream_url = command(["playerctl", "--player", player, "metadata", "xesam:url"]) or ""
+            return player, wanted.upper(), artist, title, stream_url
+    return None, "STOPPED", "", "", ""
 
-            # Score real track metadata above generic stream/player labels.
-            score = (4 if wanted == "Playing" else 0) + (2 if artist.strip() else 0)
-            score += 2 if title and title != "Audio playing" and not title.startswith("Live stream:") else 0
-            score += 1 if title else 0
-            candidates.append((score, player, wanted.upper(), artist, title, stream_url))
-
-        # If any candidate has real track info while Playing, don't consider
-        # paused players for display selection.
-        if wanted == "Playing" and candidates:
-            playing_with_metadata = any(
-                c[2] == "PLAYING" and c[4] and c[4] != "Audio playing"
-                and not c[4].startswith("Live stream:") for c in candidates
-            )
-            if playing_with_metadata:
-                break
-
-    if not candidates:
-        return None, "STOPPED", "", "", ""
-    selected = max(candidates, key=lambda c: c[0])
-    _, player, status, artist, title, stream_url = selected
-    return player, status, artist, title, stream_url
 
 def is_generic_stream_title(title):
     """Return true for transport/playlist names, not real track metadata."""
@@ -202,6 +130,13 @@ def toggle_playback():
     print(f"[MEDIA] Play/pause: {player}")
 
 
+
+
+
+def radio7_log(message):
+    """Timestamp Radio 7 diagnostic output in the user's local timezone."""
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    print(f"[{stamp}] [RADIO7] {message}", flush=True)
 
 def is_radio7_url(stream_url):
     """Only apply the Radio 7 filter to the known Moscow HLS stream."""
@@ -224,6 +159,35 @@ def set_sink_muted(muted):
     return True
 
 
+def radio7_track_debug(track):
+    """Format schedule fields from a Radio 7 track object for diagnostics."""
+    if not isinstance(track, dict):
+        return "—"
+    artist = str(track.get("artist") or "").strip()
+    title = str(track.get("title") or "").strip()
+    name = " — ".join(x for x in (artist, title) if x) or "?"
+    start_raw = track.get("startTime")
+    runtime_ms = track.get("runtime")
+    parts = [name]
+    if start_raw:
+        parts.append(f"start={start_raw}")
+        try:
+            start_dt = datetime.fromisoformat(str(start_raw).replace("Z", "+00:00"))
+            if runtime_ms is not None:
+                end_dt = start_dt + timedelta(milliseconds=float(runtime_ms))
+                parts.append(f"scheduled-end={end_dt.isoformat(timespec='seconds')}")
+        except (ValueError, TypeError, OverflowError):
+            pass
+    if runtime_ms is not None:
+        try:
+            seconds = float(runtime_ms) / 1000.0
+            mins, secs = divmod(int(seconds), 60)
+            parts.append(f"runtime={runtime_ms}ms ({mins}:{secs:02d})")
+        except (ValueError, TypeError, OverflowError):
+            parts.append(f"runtime={runtime_ms}")
+    return " | ".join(parts)
+
+
 class Radio7Metadata:
     """Reconnectable reader for Radio 7's now-playing WebSocket feed."""
     def __init__(self):
@@ -233,13 +197,17 @@ class Radio7Metadata:
         self.connected = False
         self.started = False
         self.thread = None
+        self.last_frame_wall = None
+        self.last_timeout_log = 0.0
+        self.generated_time = None
+        self.next_track = None
 
     def start(self):
         if self.started:
             return websocket is not None
         self.started = True
         if websocket is None:
-            print("[RADIO7] websocket-client is missing; install it with: python3 -m pip install websocket-client")
+            radio7_log("websocket-client missing; install with: python3 -m pip install websocket-client")
             return False
         self.thread = threading.Thread(target=self._run, name="radio7-metadata", daemon=True)
         self.thread.start()
@@ -268,16 +236,22 @@ class Radio7Metadata:
                     "subscribe": {"full": ["radio7"]},
                     "fetch": {"full": ["radio7"]}
                 }))
-                print("[RADIO7] Subscribed to radio7 metadata")
+                radio7_log("Subscribed to radio7 metadata")
                 with self.lock:
                     self.connected = True
-                print("[RADIO7] Metadata WebSocket connected")
+                radio7_log("WebSocket connected; waiting for metadata frames")
                 while True:
                     try:
                         raw = ws.recv()
                     except websocket.WebSocketTimeoutException:
-                        # Keep the socket alive; the freshness guard in the main
-                        # loop prevents decisions based on an old payload.
+                        # Report timeouts without flooding the console (socket timeout is 2s).
+                        mono = time.monotonic()
+                        if mono - self.last_timeout_log >= 10:
+                            with self.lock:
+                                last_age = mono - self.last_payload if self.last_payload else None
+                            age_text = f"last frame {last_age:.1f}s ago" if last_age is not None else "no frame received yet"
+                            radio7_log(f"WS TIMEOUT; connection still open; {age_text}")
+                            self.last_timeout_log = mono
                         continue
                     if not raw:
                         continue
@@ -293,15 +267,36 @@ class Radio7Metadata:
                             "artist": str(current.get("artist") or "").strip(),
                             "title": str(current.get("title") or "").strip(),
                             "id": current.get("id"),
+                            "startTime": current.get("startTime"),
+                            "runtime": current.get("runtime"),
                         }
+                    next_raw = radio.get("next")
+                    if isinstance(next_raw, list) and next_raw:
+                        n = next_raw[0] if isinstance(next_raw[0], dict) else {}
+                        next_track = radio7_track_debug(n)
+                    else:
+                        next_track = None
+                    generated = radio.get("generatedTime")
+                    generated_offset = "unknown"
+                    if generated:
+                        try:
+                            generated_dt = datetime.fromisoformat(str(generated).replace("Z", "+00:00"))
+                            generated_offset = f"{(datetime.now().astimezone() - generated_dt.astimezone()).total_seconds():+.0f}s"
+                        except (ValueError, TypeError):
+                            generated_offset = "unparseable"
                     with self.lock:
                         self.current = current
+                        self.next_track = next_track
+                        self.generated_time = generated
                         self.last_payload = time.monotonic()
+                        self.last_frame_wall = datetime.now().astimezone()
+                    current_text = radio7_track_debug(current) if current else "EMPTY"
+                    radio7_log(f"WS RX | current={current_text} | next={next_track or '—'} | generated={generated or '—'} | local-generated offset={generated_offset}")
             except Exception as exc:
                 with self.lock:
                     self.connected = False
                 # Avoid noisy logs for routine timeout/reconnect cycles.
-                print(f"[RADIO7] WebSocket unavailable ({exc}); retrying in {RADIO7_RECONNECT_SECONDS}s")
+                radio7_log(f"WebSocket error/disconnected: {type(exc).__name__}: {exc}; retrying in {RADIO7_RECONNECT_SECONDS}s")
                 time.sleep(RADIO7_RECONNECT_SECONDS)
             finally:
                 if ws is not None:
@@ -318,6 +313,12 @@ class Radio7SilenceController:
         self.empty_since = None
         self.ducked = False
         self.normal_volume = None
+        self._diag_state = None
+
+    def _diag(self, state, detail):
+        if state != self._diag_state:
+            radio7_log(f"DUCK STATE | {state} | {detail}")
+            self._diag_state = state
 
     def _apply_volume(self, value):
         value = max(0, min(MAX_VOLUME, value))
@@ -330,7 +331,7 @@ class Radio7SilenceController:
         ])
 
         if result is None:
-            print("[RADIO7] Could not change PipeWire volume")
+            radio7_log("Could not change PipeWire volume")
             return False
 
         return True
@@ -342,7 +343,7 @@ class Radio7SilenceController:
         current = get_volume()
 
         if current is None:
-            print("[RADIO7] Cannot read volume; skipping ducking")
+            radio7_log("Cannot read volume; skipping ducking")
             return
 
         # Remember the actual normal volume.
@@ -354,10 +355,7 @@ class Radio7SilenceController:
 
         if self._apply_volume(reduced):
             self.ducked = True
-            print(
-                f"[RADIO7] Volume ducked: "
-                f"{self.normal_volume}% -> {reduced}%"
-            )
+            radio7_log(f"Volume ducked: {self.normal_volume}% -> {reduced}%")
 
     def adjust(self, change):
         """Adjust remembered normal volume while ducking is active."""
@@ -375,20 +373,14 @@ class Radio7SilenceController:
 
         self._apply_volume(reduced)
 
-        print(
-            f"[RADIO7] Temporary volume: {reduced}% | "
-            f"Remembered normal volume: {self.normal_volume}%"
-        )
+        radio7_log(f"Temporary volume: {reduced}% | remembered normal volume: {self.normal_volume}%")
 
     def _restore(self):
         if not self.ducked:
             return
 
         if self._apply_volume(self.normal_volume):
-            print(
-                f"[RADIO7] Music restored: "
-                f"volume back to {self.normal_volume}%"
-            )
+            radio7_log(f"Music restored: volume back to {self.normal_volume}%")
 
             self.ducked = False
             self.normal_volume = None
@@ -399,18 +391,23 @@ class Radio7SilenceController:
 
         # Radio 7 is no longer the active playing source.
         if not active:
+            self._diag("INACTIVE", "Radio 7 is not the active playing source")
             self._restore()
             self.empty_since = None
             return
 
         # Never make decisions using stale metadata.
         if not connected or age is None or age > RADIO7_WS_STALE_SECONDS:
+            age_text = f"age={age:.1f}s" if age is not None else "age=unknown"
+            self._diag("STALE/NO FEED", f"connected={connected}; {age_text}; ducking suppressed")
             self._restore()
             self.empty_since = None
             return
 
         # Music or track metadata is available.
         if current:
+            track = f"{current.get('artist','')} — {current.get('title','')}"
+            self._diag("TRACK", f"metadata says music: {track}; age={age:.1f}s")
             self.empty_since = None
             self._restore()
             return
@@ -418,12 +415,14 @@ class Radio7SilenceController:
         # No current track: potentially an advertisement or news.
         if self.empty_since is None:
             self.empty_since = now
+            self._diag("EMPTY CURRENT", f"fresh feed has no current track; hold {RADIO7_SILENCE_DELAY_SECONDS}s before ducking")
 
-        if (
-            not self.ducked
-            and now - self.empty_since >= RADIO7_SILENCE_DELAY_SECONDS
-        ):
+        elapsed = now - self.empty_since
+        if not self.ducked and elapsed >= RADIO7_SILENCE_DELAY_SECONDS:
+            radio7_log(f"DUCK DECISION | empty-current duration={elapsed:.1f}s exceeds delay; attempting duck")
             self._duck()
+        elif not self.ducked:
+            self._diag("EMPTY CURRENT", f"waiting {max(0, RADIO7_SILENCE_DELAY_SECONDS - elapsed):.1f}s more before duck")
 
 
 def cpu_percent(state):
@@ -527,14 +526,11 @@ def compact_text(value, max_encoded=48):
     return value
 
 
-def send_state(ser, volume, normal_volume, secondary_volume, media, telemetry, history_cpu, history_gpu):
+def send_state(ser, volume, media, telemetry, history_cpu, history_gpu):
     fields = [("type", "STATE")]
     player, status, artist, title, stream_url = media
     if volume is not None:
         fields.append(("volume", volume))
-    if normal_volume is not None:
-        fields.append(("normalvolume", normal_volume))
-    fields.append(("secondaryvol", secondary_volume if secondary_volume is not None else -1))
     fields.extend([
         ("status", status), ("artist", compact_text(artist)), ("title", compact_text(title)),
         ("cpu", telemetry["cpu"] if telemetry["cpu"] is not None else -1),
@@ -634,9 +630,6 @@ def main():
             last_cpu_poll = 0.0
             last_media_poll = 0.0
             cached_volume = None
-            cached_normal_volume = None
-            cached_secondary_volume = None
-            last_secondary_poll = 0.0
             cached_media = (None, "STOPPED", "", "", "")
             radio7 = Radio7Metadata()
             radio7_ducking = Radio7SilenceController()
@@ -649,18 +642,7 @@ def main():
                     telemetry["cpu"] = cpu_percent(state)
                     telemetry["memory"] = memory_percent()
                     cached_volume = get_volume()
-                    cached_normal_volume = (radio7_ducking.normal_volume
-                        if radio7_ducking.ducked else cached_volume)
                     last_cpu_poll = now
-                # Route discovery is slower than the UI loop and uses current IDs.
-                if now - last_secondary_poll >= 1.0:
-                    sink_name, sink_volume = get_secondary_output_volume()
-                    # (None, None) means a transient query failure; retain cache.
-                    if sink_name and sink_volume is not None:
-                        cached_secondary_volume = sink_volume
-                    elif sink_name == "":
-                        cached_secondary_volume = None
-                    last_secondary_poll = now
                 if now - last_media_poll >= 1.0:
                     cached_media = get_player_info()
                     last_media_poll = now
@@ -705,12 +687,11 @@ def main():
                     last_history = now
                 if now - last_send >= UPDATE_INTERVAL:
                     volume, status, artist, title = send_state(
-                        ser, cached_volume, cached_normal_volume, cached_secondary_volume,
-                        cached_media, telemetry, history_cpu, history_gpu
+                        ser, cached_volume, cached_media, telemetry, history_cpu, history_gpu
                     )
-                    print(f"[STATUS] {volume if volume is not None else '--'}% | {status} | "
-                          f"CPU {telemetry['cpu'] if telemetry['cpu'] is not None else '--'}% | "
-                          f"GPU {telemetry['gpu'] if telemetry['gpu'] is not None else '--'}%")
+                    #print(f"[STATUS] {volume if volume is not None else '--'}% | {status} | "
+                    #      f"CPU {telemetry['cpu'] if telemetry['cpu'] is not None else '--'}% | "
+                    #      f"GPU {telemetry['gpu'] if telemetry['gpu'] is not None else '--'}%")
                     last_send = now
                 time.sleep(0.01)
     except serial.SerialException as exc:
