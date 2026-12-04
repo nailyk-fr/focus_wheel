@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Focus Wheel v2.3 Linux companion. ESP32-WROOM-32 / FW2 protocol.
+"""Focus Wheel v2.3.1 Linux companion. ESP32-WROOM-32 / FW2 protocol.
 
-The FW2 framing and existing STATE/COMMAND fields remain compatible.  New
-STATE fields (normalvolume, secondaryvol, manualduck) and the "duck" command
-are additive, so older firmware can ignore them safely.
+FW2 framing and STATE/COMMAND fields remain compatible. New STATE fields
+(normalvolume, secondaryvol, manualduck) and the "duck" command are additive.
+
+Printable metadata is sent as UTF-8. Only percent signs and control bytes are
+percent-escaped, so the existing ESP32 decodeValue() remains compatible.
+Outgoing STATE frames are kept within the ESP32's 768-byte receive limit by
+trimming artist/title metadata at UTF-8 character boundaries when necessary.
 """
 
 import argparse
@@ -16,7 +20,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from collections import deque
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
 import serial
 
@@ -30,7 +34,9 @@ UPDATE_INTERVAL = 0.3
 HISTORY_INTERVAL = 1.0
 HISTORY_SECONDS = 60
 MAX_VOLUME = 100
-MAX_MESSAGE = 512
+# The ESP32 firmware declares MAX_MESSAGE=768. This limit includes the FW2
+# prefix and final MESSAGE_END byte, leaving at most 767 buffered payload bytes.
+MAX_MESSAGE = 768
 FIELD_SEPARATOR = b"\x1c"
 MESSAGE_END = b"\x1d"
 SERIAL_RECONNECT_SECONDS = 3.0
@@ -42,7 +48,6 @@ RADIO7_WS_URL = "wss://meta.hostingradio.ru/emg/ws?format=native"
 RADIO7_SILENCE_DELAY_SECONDS = 4
 RADIO7_DUCK_LEVEL_PERCENT = 50
 # Smooth duck transitions. These are fade durations, not pre-duck delays.
-# Adjust independently: a slower fade-up often sounds more natural.
 DUCK_FADE_DOWN_SECONDS = 1.0
 DUCK_FADE_UP_SECONDS = 1.6
 DUCK_FADE_UPDATE_SECONDS = 0.05
@@ -338,7 +343,7 @@ class Radio7SilenceController:
     """Radio 7 schedule ducking plus a persistent manual duck override.
 
     Volume changes are interpolated by the main loop, rather than jumping
-    directly to the ducked/restored level. ``normal_volume`` remains populated
+    directly to the ducked/restored level. normal_volume remains populated
     for the entire fade-down and fade-up, allowing the ESP32 LED ring to show
     the user's intended level instead of following the temporary duck level.
 
@@ -386,8 +391,6 @@ class Radio7SilenceController:
 
     def _apply_volume(self, value):
         value = max(0.0, min(float(MAX_VOLUME), float(value)))
-        # Three decimal places in the normalized PipeWire value give the fade
-        # finer steps than the integer percentage shown on the display.
         result = command([
             "wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@",
             f"{value / 100.0:.3f}"
@@ -481,7 +484,6 @@ class Radio7SilenceController:
         value = self.transition_from + (self.transition_to - self.transition_from) * eased
 
         if not self._apply_volume(value):
-            # Keep the transition pending and retry on the next service tick.
             self.transition_last_write = now
             return
 
@@ -521,9 +523,6 @@ class Radio7SilenceController:
             target = self.normal_volume * RADIO7_DUCK_LEVEL_PERCENT / 100.0
             self._start_transition(target, self.fade_down, restoring=False)
         else:
-            # The user turned the duck off while the fade-up was in progress.
-            # Encoder changes then adjust the final (normal) target, not a
-            # fresh temporary duck target.
             self._start_transition(self.normal_volume, self.fade_up, restoring=True)
 
         shown = self.normal_volume * RADIO7_DUCK_LEVEL_PERCENT / 100.0 if requested else self.normal_volume
@@ -634,8 +633,6 @@ class Radio7SilenceController:
 
         self.stale_since = None
 
-        # An automatic duck window is complete. Remember the schedule start so
-        # the same stale 'next' entry cannot immediately arm itself again.
         if self.auto_duck_until is not None and wall_now >= self.auto_duck_until:
             finished = self.pending_start
             self.auto_duck_until = None
@@ -717,12 +714,12 @@ class Radio7SilenceController:
             self._service_transition()
             time.sleep(min(DUCK_FADE_UPDATE_SECONDS, 0.02))
 
-        # Safety net: never leave the sink attenuated if the process exits.
         if self.ducked and self.normal_volume is not None:
             target = self.normal_volume
             if self._apply_volume(target):
                 self.current_volume = float(target)
                 self._finish_restore("shutdown safety restore")
+
 
 def cpu_percent(state):
     try:
@@ -796,12 +793,7 @@ def gpu_metrics():
 
 
 def get_secondary_stream_volume():
-    """Return the second active PipeWire application-stream volume, if present.
-
-    The main bar remains the default sink/master volume.  The optional second
-    bar is the gain of the second running Stream/Output/Audio node.  It is not
-    a second hardware sink and is not changed by the encoder.
-    """
+    """Return the second active PipeWire application-stream volume, if present."""
     raw = command(["pw-dump"], timeout=2.5)
     if not raw:
         return None
@@ -835,18 +827,105 @@ def get_secondary_stream_volume():
     return volume
 
 
+def encode_value(value):
+    """Encode a value as UTF-8, escaping only percent and control bytes.
+
+    The ESP32's existing decodeValue() copies ordinary bytes unchanged and
+    decodes %HH sequences. Escaping percent itself avoids accidentally
+    interpreting a literal text sequence such as "%20" as a space.
+    """
+    result = bytearray()
+    for byte in str(value).encode("utf-8"):
+        if byte == 0x25 or byte < 0x20 or byte == 0x7F:
+            result.extend(f"%{byte:02X}".encode("ascii"))
+        else:
+            result.append(byte)
+    return bytes(result)
+
+
 def encode_field(key, value):
-    return f"{key}={quote(str(value), safe='-_.~')}".encode("ascii")
+    return key.encode("ascii") + b"=" + encode_value(value)
 
 
-def build_message(fields):
+def truncate_encoded(value, max_wire_bytes):
+    """Truncate text without splitting UTF-8 characters or %HH escapes."""
+    kept = []
+    used = 0
+    for character in str(value or ""):
+        encoded = encode_value(character)
+        if used + len(encoded) > max_wire_bytes:
+            break
+        kept.append(character)
+        used += len(encoded)
+    return "".join(kept)
+
+
+def _assemble_message(fields):
     parts = [b"FW2"]
     for key, value in fields:
         parts.extend((FIELD_SEPARATOR, encode_field(key, value)))
     parts.append(MESSAGE_END)
-    message = b"".join(parts)
+    return b"".join(parts)
+
+
+def build_message(fields):
+    """Build a frame, trimming artist then title if the frame is too large.
+
+    Trimming is performed against the actual encoded wire length and only at
+    Unicode character boundaries. All other fields (especially the two fixed
+    60-sample graph histories) are preserved.
+    """
+    fitted = [(str(key), str(value)) for key, value in fields]
+    message = _assemble_message(fitted)
+    if len(message) <= MAX_MESSAGE:
+        return message
+
+    original_lengths = {}
+    for key in ("artist", "title"):
+        for index, (field_key, value) in enumerate(fitted):
+            if field_key == key:
+                original_lengths[key] = len(encode_value(value))
+                break
+
+    # Artist is the lower-priority display field; preserve as much of the
+    # title as possible. Each pass removes only the minimum required wire bytes.
+    for key in ("artist", "title"):
+        if len(message) <= MAX_MESSAGE:
+            break
+        for index, (field_key, value) in enumerate(fitted):
+            if field_key != key:
+                continue
+            current_wire_length = len(encode_value(value))
+            excess = len(message) - MAX_MESSAGE
+            allowed = max(0, current_wire_length - excess)
+            fitted[index] = (field_key, truncate_encoded(value, allowed))
+            message = _assemble_message(fitted)
+            break
+
     if len(message) > MAX_MESSAGE:
-        raise ValueError(f"Outgoing message too large ({len(message)} bytes)")
+        # Last-resort metadata omission. This should only be needed if other
+        # fields are changed in a future version; don't sacrifice telemetry.
+        for key in ("artist", "title"):
+            fitted = [
+                (field_key, "" if field_key == key else value)
+                for field_key, value in fitted
+            ]
+        message = _assemble_message(fitted)
+
+    if len(message) > MAX_MESSAGE:
+        # The fixed protocol fields themselves should comfortably fit. Keep a
+        # bounded failure mode for future schema changes and report it to main.
+        raise ValueError(
+            f"Fixed STATE fields exceed receiver limit ({len(message)} > {MAX_MESSAGE} bytes)"
+        )
+
+    # Log exact metadata lengths without printing full track names.
+    for key, old_length in original_lengths.items():
+        new_value = next((value for field_key, value in fitted if field_key == key), "")
+        new_length = len(encode_value(new_value))
+        if new_length < old_length:
+            debug_log("serial", f"STATE {key} trimmed to fit frame: {old_length} -> {new_length} wire bytes")
+    debug_log("serial", f"STATE frame trimmed to {len(message)}/{MAX_MESSAGE} bytes")
     return message
 
 
@@ -854,12 +933,9 @@ def history_hex(history):
     return "".join(f"{max(0, min(100, int(v))):02X}" for v in history)
 
 
-def compact_text(value, max_encoded=48):
-    """Keep UTF-8/percent-encoded metadata within the fixed serial frame budget."""
-    value = str(value or "")
-    while value and len(quote(value, safe="-_.~")) > max_encoded:
-        value = value[:-1]
-    return value
+def compact_text(value, max_wire_bytes=MAX_MESSAGE):
+    """Put a generous per-field bound on metadata; frame fitting is done later."""
+    return truncate_encoded(str(value or ""), max_wire_bytes)
 
 
 def send_state(ser, volume, media, telemetry, history_cpu, history_gpu,
@@ -976,7 +1052,7 @@ def non_negative_seconds(value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Focus Wheel v2.3 Linux companion")
+    parser = argparse.ArgumentParser(description="Focus Wheel v2.3.1 Linux companion")
     parser.add_argument("--port", required=True)
     parser.add_argument("--verbose", action="store_true", help="Enable all diagnostic categories")
     parser.add_argument("--debug", action="append", choices=["radio7", "telemetry", "serial", "audio", "all"], default=[], help="Enable diagnostics for a subsystem (repeatable)")
@@ -993,7 +1069,7 @@ def main():
         DEBUG_FLAGS.add("all")
 
     print("\n====================================")
-    print(" FOCUS WHEEL - LINUX SERVICE V2.3")
+    print(" FOCUS WHEEL - LINUX SERVICE V2.3.1")
     print("====================================")
     print(f"Serial: {args.port} | 115200 baud | FW2 protocol")
     print(f"Telemetry interval: {UPDATE_INTERVAL:.1f}s | Graph window: {HISTORY_SECONDS}s")
@@ -1092,7 +1168,6 @@ def main():
                 cached_secondary_volume = get_secondary_stream_volume()
                 last_secondary_poll = now
 
-            # nvidia-smi and sensors are comparatively expensive; poll at 1 Hz.
             if now - last_gpu_poll >= 1.0:
                 gpu, gtemp, used, total = gpu_metrics()
                 telemetry.update(gpu=gpu, gputemp=gtemp, gpumem=used, gpumemtotal=total)
@@ -1117,6 +1192,13 @@ def main():
                         history_cpu, history_gpu, radio7_ducking,
                         cached_secondary_volume,
                     )
+                    last_send = now
+                except ValueError as exc:
+                    # build_message should normally fit by trimming metadata.
+                    # This catches a future schema change that makes even the
+                    # fixed fields too large; skip one frame, never kill service.
+                    print(f"[SERIAL] STATE frame skipped: {exc}")
+                    debug_log("serial", "STATE could not fit after metadata truncation")
                     last_send = now
                 except (serial.SerialException, OSError) as exc:
                     print(f"[SERIAL] Write failed on {args.port}: {exc}; reconnecting")
