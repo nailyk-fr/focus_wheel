@@ -4,10 +4,10 @@
 #include <Adafruit_NeoPixel.h>
 
 // ============================================================
-// FOCUS WHEEL v2.6.2
+// FOCUS WHEEL v2.6.3
 // ESP32-WROOM-32 / FW2 key-value protocol
 //
-// Additions in v2.5:
+// Additions in v2.5 and subsequent v2.6.x revisions:
 // - Detects companion loss from the missing FW2 STATE heartbeat.
 // - Greys the dashboard and dims the TFT backlight while disconnected.
 // - Configurable online/offline backlight brightness with a soft ramp.
@@ -21,6 +21,7 @@
 // - CPU/GPU temperature text uses configurable green/orange/red gradients.
 // - Compact top section and enlarged, aligned CPU/GPU history charts.
 //
+// v2.6.3: quadrature encoder decoding and independent button debouncing.
 // Existing GPIO assignments, encoder direction and FW2 framing are kept.
 // ============================================================
 
@@ -53,15 +54,24 @@ unsigned long lastBacklightRamp = 0;
 #define ENC_B  33
 #define ENC_SW 25
 
-int lastA = HIGH;
+// Quadrature decoder state. The state table cancels short contact-bounce
+// reversals instead of suppressing all encoder edges during a fixed time.
+uint8_t encoderState = 0;
+int8_t encoderTransition = 0;
+
+// Pushbuttons are active-low (GPIO -> button -> GND).
 bool lastButtonReading = HIGH;
 bool buttonState = HIGH;
+bool lastDuckButtonReading = HIGH;
+bool duckButtonState = HIGH;
 
-unsigned long lastDebounceTime = 0;
-unsigned long lastEncoderEvent = 0;
+unsigned long lastButtonChangeMs = 0;
+unsigned long lastDuckButtonChangeMs = 0;
 
-const unsigned long debounceDelay = 40;
-const unsigned long encoderDebounce = 5;
+const unsigned long BUTTON_DEBOUNCE_MS = 40;
+const unsigned long DUCK_BUTTON_DEBOUNCE_MS = 40;
+
+// One full quadrature cycle is four valid transitions on this decoder.
 
 // NeoPixels
 #define LED_PIN 4
@@ -79,17 +89,15 @@ Adafruit_NeoPixel leds(
 );
 
 // Manual duck control. Wire the button between GPIO17 and GND.
-// Wire GPIO21 -> resistor -> LED anode; LED cathode -> GND.
+// Active-low LED wiring: 3.3V -> resistor -> LED anode (+);
+// LED cathode (-) -> GPIO21.
 #define DUCK_BUTTON_PIN 17
 #define DUCK_LED_PIN    21
 
 // Indicator brightness: 0..255. The physical resistor also limits current.
-const uint8_t DUCK_LED_BRIGHTNESS = 72;
+const uint8_t DUCK_LED_BRIGHTNESS = 18;
 
 bool manualDuck = false;
-bool lastDuckButtonReading = HIGH;
-bool duckButtonState = HIGH;
-unsigned long lastDuckDebounceTime = 0;
 
 
 // ============================================================
@@ -438,7 +446,14 @@ void serviceBacklight() {
 
 
 void updateDuckIndicator() {
-  analogWrite(DUCK_LED_PIN, (pcConnected && manualDuck) ? DUCK_LED_BRIGHTNESS : 0);
+  // The indicator represents manual ducking only. Automatic ducking does
+  // not affect this LED. Keep it off whenever the companion is disconnected.
+  const bool shouldLight = pcConnected && manualDuck;
+  const uint8_t brightness = shouldLight ? DUCK_LED_BRIGHTNESS : 0;
+
+  // Active-low wiring: LOW turns the LED on, HIGH turns it off.
+  // Invert the duty cycle so brightness=0 means fully OFF.
+  analogWrite(DUCK_LED_PIN, 255 - brightness);
 }
 
 
@@ -627,57 +642,87 @@ void toggleManualDuck() {
 // 8. ENCODER AND BUTTON MANAGEMENT
 // ============================================================
 
+// Full-step quadrature decoder. Invalid jumps are ignored, and bounce
+// transitions in the opposite direction cancel the partial movement.
+const int8_t encoderTable[16] = {
+   0, -1,  1,  0,
+   1,  0,  0, -1,
+  -1,  0,  0,  1,
+   0,  1, -1,  0
+};
+
 void readEncoder() {
-  int currentA = digitalRead(ENC_A);
+  uint8_t currentState =
+      (digitalRead(ENC_A) << 1) |
+       digitalRead(ENC_B);
 
-  if (currentA != lastA && currentA == LOW) {
-    unsigned long now = millis();
+  if (currentState == encoderState) return;
 
-    if (now - lastEncoderEvent >= encoderDebounce) {
-      lastEncoderEvent = now;
+  uint8_t index = (encoderState << 2) | currentState;
+  encoderTransition += encoderTable[index];
+  encoderState = currentState;
 
-      // Preserve confirmed v2.0 direction.
-      if (digitalRead(ENC_B) != currentA) {
-        changeVolume(-2);
-      } else {
-        changeVolume(2);
-      }
-    }
+  // Preserve the established v2.0 direction and 2% volume step.
+  if (encoderTransition >= 4) {
+    encoderTransition = 0;
+    changeVolume(-2);
+  }
+  else if (encoderTransition <= -4) {
+    encoderTransition = 0;
+    changeVolume(2);
+  }
+}
+
+
+// Returns true exactly once when a debounced active-low press is detected.
+// Each button has its own reading, stable state and timer.
+bool updateDebouncedButton(
+    uint8_t pin,
+    bool &lastReading,
+    bool &stableState,
+    unsigned long &lastChangeMs,
+    unsigned long debounceMs
+) {
+  bool reading = digitalRead(pin);
+  unsigned long now = millis();
+
+  if (reading != lastReading) {
+    lastReading = reading;
+    lastChangeMs = now;
   }
 
-  lastA = currentA;
+  if ((now - lastChangeMs) >= debounceMs && reading != stableState) {
+    stableState = reading;
+    return (stableState == LOW);
+  }
+
+  return false;
 }
 
 
 void readButton() {
-  bool reading = digitalRead(ENC_SW);
-
-  if (reading != lastButtonReading) {
-    lastDebounceTime = millis();
+  if (updateDebouncedButton(
+        ENC_SW,
+        lastButtonReading,
+        buttonState,
+        lastButtonChangeMs,
+        BUTTON_DEBOUNCE_MS
+      )) {
+    togglePlayback();
   }
-
-  if (millis() - lastDebounceTime > debounceDelay && reading != buttonState) {
-    buttonState = reading;
-    if (buttonState == LOW) togglePlayback();
-  }
-
-  lastButtonReading = reading;
 }
 
 
 void readDuckButton() {
-  bool reading = digitalRead(DUCK_BUTTON_PIN);
-
-  if (reading != lastDuckButtonReading) {
-    lastDuckDebounceTime = millis();
+  if (updateDebouncedButton(
+        DUCK_BUTTON_PIN,
+        lastDuckButtonReading,
+        duckButtonState,
+        lastDuckButtonChangeMs,
+        DUCK_BUTTON_DEBOUNCE_MS
+      )) {
+    toggleManualDuck();
   }
-
-  if (millis() - lastDuckDebounceTime > debounceDelay && reading != duckButtonState) {
-    duckButtonState = reading;
-    if (duckButtonState == LOW) toggleManualDuck();
-  }
-
-  lastDuckButtonReading = reading;
 }
 
 
@@ -1303,14 +1348,23 @@ void setup() {
   pinMode(ENC_A, INPUT_PULLUP);
   pinMode(ENC_B, INPUT_PULLUP);
   pinMode(ENC_SW, INPUT_PULLUP);
-  lastA = digitalRead(ENC_A);
 
-  // Manual duck pushbutton and indicator.
+  // Start the quadrature decoder from the encoder's actual idle state.
+  encoderState =
+      (digitalRead(ENC_A) << 1) |
+       digitalRead(ENC_B);
+  encoderTransition = 0;
+
+  // Manual duck pushbutton and active-low PWM indicator.
   pinMode(DUCK_BUTTON_PIN, INPUT_PULLUP);
   pinMode(DUCK_LED_PIN, OUTPUT);
-  analogWrite(DUCK_LED_PIN, 0);
-  lastDuckButtonReading = digitalRead(DUCK_BUTTON_PIN);
-  duckButtonState = lastDuckButtonReading;
+  analogWrite(DUCK_LED_PIN, 255);  // Start OFF.
+
+  // Initialize each debouncer to the actual pin state at boot.
+  lastButtonReading = buttonState = digitalRead(ENC_SW);
+  lastDuckButtonReading = duckButtonState = digitalRead(DUCK_BUTTON_PIN);
+  lastButtonChangeMs = millis();
+  lastDuckButtonChangeMs = lastButtonChangeMs;
 
   leds.begin();
   leds.setBrightness(LED_BRIGHTNESS);
