@@ -2,9 +2,10 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include <Adafruit_NeoPixel.h>
+#include <esp_system.h>
 
 // ============================================================
-// FOCUS WHEEL v2.6.3
+// FOCUS WHEEL v2.6.5
 // ESP32-WROOM-32 / FW2 key-value protocol
 //
 // Additions in v2.5 and subsequent v2.6.x revisions:
@@ -22,6 +23,9 @@
 // - Compact top section and enlarged, aligned CPU/GPU history charts.
 //
 // v2.6.3: quadrature encoder decoding and independent button debouncing.
+// v2.6.4: dim, randomized offline NeoPixel snake animation.
+// v2.6.5: fixes offline animation state declaration order and adds
+// fractional brightness on the leading volume LED for smoother indication.
 // Existing GPIO assignments, encoder direction and FW2 framing are kept.
 // ============================================================
 
@@ -77,6 +81,18 @@ const unsigned long DUCK_BUTTON_DEBOUNCE_MS = 40;
 #define LED_PIN 4
 #define LED_COUNT 7
 #define LED_BRIGHTNESS 35
+
+// Offline NeoPixel animation. This is an additional per-pixel intensity
+// multiplier (0..255) on top of LED_BRIGHTNESS above. Lower it for a dimmer
+// disconnected animation; raise it if the snake is difficult to see.
+const uint8_t OFFLINE_ANIMATION_INTENSITY = 48;
+const unsigned long OFFLINE_ANIMATION_INTERVAL_MS = 140;
+const uint8_t OFFLINE_SNAKE_MIN_LENGTH = 2;
+const uint8_t OFFLINE_SNAKE_MAX_LENGTH = LED_COUNT - 1;
+
+// Declared here because setPCConnected() resets it before the animation
+// implementation section later in the file.
+bool offlineSnakeInitialized = false;
 
 // Rotate the logical volume ring around the physical ring.
 // Increase/decrease this value (0..LED_COUNT-1) to move the first LED.
@@ -464,6 +480,9 @@ void setPCConnected(bool connected) {
 
   if (pcConnected) {
     setBacklightTarget(BACKLIGHT_ONLINE_BRIGHTNESS);
+    offlineSnakeInitialized = false;
+    leds.clear();
+    leds.show();
   } else {
     // These are deliberately reset so stale values cannot look live.
     volumeValid = false;
@@ -527,9 +546,34 @@ uint32_t wheelColour(byte position) {
 }
 
 
+// Scale a colour without changing its hue. Used for the partially filled
+// leading pixel in volume mode, so volume changes are not quantized to one
+// full LED at a time.
+uint32_t scaleLedColour(uint32_t colour, uint8_t brightness) {
+  uint8_t red = (colour >> 16) & 0xFF;
+  uint8_t green = (colour >> 8) & 0xFF;
+  uint8_t blue = colour & 0xFF;
+
+  red = (uint16_t)red * brightness / 255;
+  green = (uint16_t)green * brightness / 255;
+  blue = (uint16_t)blue * brightness / 255;
+
+  return leds.Color(red, green, blue);
+}
+
+
 unsigned long lastPartyUpdate = 0;
 uint8_t partyHue = 0;
 const unsigned long partyInterval = 110;
+
+// State for the disconnected/offline snake. Each snake keeps one random
+// colour and length for a complete lap, then a new one starts immediately.
+uint32_t offlineSnakeColour = 0;
+uint8_t offlineSnakeLength = OFFLINE_SNAKE_MIN_LENGTH;
+int offlineSnakeHead = 0;
+int8_t offlineSnakeDirection = 1;
+uint8_t offlineSnakeSteps = 0;
+unsigned long lastOfflineAnimation = 0;
 
 
 // While ducking, keep the ring at the user's remembered normal volume.
@@ -556,12 +600,27 @@ void updateLEDs() {
     return;
   }
 
-  int active = map(ringVolume, 0, 100, 0, LED_COUNT);
-  uint32_t colour = volumeLedColour(ringVolume);
+  // Convert volume into LED units using hundredths of one pixel.
+  // The integer part gives fully lit pixels; the remainder controls the
+  // brightness of the next pixel for a smooth intermediate volume display.
+  const uint16_t scaledVolume = (uint16_t)constrain(ringVolume, 0, 99) * LED_COUNT;
+  const uint8_t fullPixels = scaledVolume / 100;
+  const uint8_t partialPercent = scaledVolume % 100;
+  const uint32_t colour = volumeLedColour(ringVolume);
 
-  for (int i = 0; i < active; i++) {
+  for (uint8_t i = 0; i < fullPixels; i++) {
     int physicalIndex = (LED_COUNT - 1 - i + LED_SHIFT + LED_COUNT) % LED_COUNT;
     leds.setPixelColor(physicalIndex, colour);
+  }
+
+  if (partialPercent > 0 && fullPixels < LED_COUNT) {
+    const uint8_t partialBrightness = (uint16_t)partialPercent * 255 / 100;
+    const int physicalIndex =
+        (LED_COUNT - 1 - fullPixels + LED_SHIFT + LED_COUNT) % LED_COUNT;
+    leds.setPixelColor(
+      physicalIndex,
+      scaleLedColour(colour, partialBrightness)
+    );
   }
 
   leds.show();
@@ -583,6 +642,70 @@ void servicePartyMode() {
   }
 
   leds.show();
+}
+
+
+void startOfflineSnake() {
+  // Keep the maximum below the full ring so the moving segment always has
+  // at least one dark pixel separating its head from its tail.
+  uint8_t minLength = constrain((int)OFFLINE_SNAKE_MIN_LENGTH, 1, LED_COUNT - 1);
+  uint8_t maxLength = constrain((int)OFFLINE_SNAKE_MAX_LENGTH, minLength, LED_COUNT - 1);
+
+  offlineSnakeLength = (uint8_t)random(minLength, maxLength + 1);
+  offlineSnakeColour = wheelColour((byte)random(0, 256));
+  offlineSnakeHead = random(0, LED_COUNT);
+  offlineSnakeDirection = (random(0, 2) == 0) ? -1 : 1;
+  offlineSnakeSteps = 0;
+  offlineSnakeInitialized = true;
+}
+
+
+void serviceOfflineAnimation() {
+  if (pcConnected) {
+    offlineSnakeInitialized = false;
+    return;
+  }
+
+  unsigned long now = millis();
+  if (now - lastOfflineAnimation < OFFLINE_ANIMATION_INTERVAL_MS) return;
+  lastOfflineAnimation = now;
+
+  if (!offlineSnakeInitialized) startOfflineSnake();
+
+  uint8_t red = (offlineSnakeColour >> 16) & 0xFF;
+  uint8_t green = (offlineSnakeColour >> 8) & 0xFF;
+  uint8_t blue = offlineSnakeColour & 0xFF;
+
+  leds.clear();
+
+  // Draw a fading tail behind the head. The software intensity multiplier
+  // keeps this animation much dimmer than the normal volume indication.
+  for (uint8_t tail = 0; tail < offlineSnakeLength; tail++) {
+    uint8_t tailLevel = (offlineSnakeLength <= 1)
+      ? 255
+      : (uint8_t)map(tail, 0, offlineSnakeLength - 1, 255, 72);
+
+    uint8_t intensity = (uint16_t)OFFLINE_ANIMATION_INTENSITY * tailLevel / 255;
+
+    uint8_t r = (uint16_t)red * intensity / 255;
+    uint8_t g = (uint16_t)green * intensity / 255;
+    uint8_t b = (uint16_t)blue * intensity / 255;
+
+    int pixel = offlineSnakeHead - ((int)tail * offlineSnakeDirection);
+    pixel = (pixel % LED_COUNT + LED_COUNT) % LED_COUNT;
+    leds.setPixelColor(pixel, r, g, b);
+  }
+
+  leds.show();
+
+  // Move one position. After one full lap, choose a new random colour,
+  // length, starting point and direction without inserting a blank frame.
+  offlineSnakeHead = (offlineSnakeHead + offlineSnakeDirection + LED_COUNT) % LED_COUNT;
+  offlineSnakeSteps++;
+
+  if (offlineSnakeSteps >= LED_COUNT) {
+    startOfflineSnake();
+  }
 }
 
 
@@ -1334,6 +1457,7 @@ void refreshDisplay() {
 
 void setup() {
   Serial.begin(115200);
+  randomSeed((unsigned long)esp_random());
 
   // PWM backlight. analogWrite() is supported by current ESP32 Arduino cores.
   pinMode(TFT_BL, OUTPUT);
@@ -1389,6 +1513,7 @@ void loop() {
   readButton();
   readDuckButton();
 
+  serviceOfflineAnimation();
   servicePartyMode();
   serviceMarquee();
   serviceBacklight();
