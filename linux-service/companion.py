@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focus Wheel v2.3.1 Linux companion. ESP32-WROOM-32 / FW2 protocol.
+"""Focus Wheel v2.3.2 Linux companion. ESP32-WROOM-32 / FW2 protocol.
 
 FW2 framing and STATE/COMMAND fields remain compatible. New STATE fields
 (normalvolume, secondaryvol, manualduck) and the "duck" command are additive.
@@ -60,9 +60,9 @@ RADIO7_AUDIO_OFFSET_SECONDS = 78.0
 RADIO7_DUCK_LEAD_SECONDS = 5.0
 RADIO7_MAX_DUCK_SECONDS = 120.0
 
-# The second display bar is the volume of the second running PipeWire
-# application playback stream, but is shown only when at least two are active.
-PIPEWIRE_STREAM_POLL_INTERVAL = 1.0
+# The second display bar shows the first non-default output device that has
+# at least one uncorked (actively playing) PulseAudio/PipeWire playback stream.
+SECONDARY_DEVICE_POLL_INTERVAL = 1.0
 
 DEBUG_FLAGS = set()
 
@@ -792,38 +792,150 @@ def gpu_metrics():
         return None, None, None, None
 
 
-def get_secondary_stream_volume():
-    """Return the second active PipeWire application-stream volume, if present."""
-    raw = command(["pw-dump"], timeout=2.5)
+def pactl_default_sink_name():
+    """Return the default sink's PulseAudio-compatible name."""
+    name = command(["pactl", "get-default-sink"])
+    if name:
+        return name.strip()
+
+    # Compatibility fallback for pactl versions without get-default-sink.
+    info = command(["pactl", "info"])
+    match = re.search(r"^Default Sink:\s*(\S+)\s*$", info or "", re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def pactl_sink_table():
+    """Return {sink_index: sink_name} from pactl's machine-readable listing."""
+    raw = command(["pactl", "list", "short", "sinks"])
     if not raw:
         return None
+
+    sinks = {}
+    for line in raw.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].isdigit():
+            sinks[int(fields[0])] = fields[1]
+    return sinks
+
+
+def pactl_active_sink_inputs():
+    """Return {sink_index: set(application_names)} for actively playing streams.
+
+    In pactl's sink-input listing, ``Sink:`` is the actual destination sink
+    index. ``Corked: no`` excludes paused streams, which may otherwise remain
+    present in PipeWire's graph in the RUNNING state.
+    """
+    raw = command(["pactl", "list", "sink-inputs"], timeout=2.5)
+    if raw is None:
+        return None
+
+    active = {}
+    blocks = re.split(r"(?m)(?=^Sink Input #\d+\s*$)", raw)
+    for block in blocks:
+        if not re.search(r"(?m)^Sink Input #\d+\s*$", block):
+            continue
+
+        sink_match = re.search(r"(?m)^\s*Sink:\s*(\d+)\s*$", block)
+        corked_match = re.search(r"(?m)^\s*Corked:\s*(yes|no)\s*$", block, re.IGNORECASE)
+        if not sink_match or not corked_match or corked_match.group(1).lower() != "no":
+            continue
+
+        properties = block.split("Properties:", 1)[1] if "Properties:" in block else block
+        app_match = re.search(
+            r'(?m)^\s*application\.name\s*=\s*"([^"\n]*)"', properties
+        )
+        node_match = re.search(
+            r'(?m)^\s*node\.name\s*=\s*"([^"\n]*)"', properties
+        )
+        media_match = re.search(
+            r'(?m)^\s*media\.name\s*=\s*"([^"\n]*)"', properties
+        )
+        app_name = (
+            (app_match.group(1) if app_match else None)
+            or (node_match.group(1) if node_match else None)
+            or (media_match.group(1) if media_match else None)
+            or "unknown application"
+        )
+        sink_id = int(sink_match.group(1))
+        active.setdefault(sink_id, set()).add(app_name)
+
+    return active
+
+
+def pactl_sink_volume(sink_name):
+    """Read a sink's master volume via pactl and average its channel levels."""
+    result = command(["pactl", "get-sink-volume", str(sink_name)])
+    if not result:
+        return None
+
+    # Typical output: front-left: 65536 / 100% / 0.00 dB, ...
+    values = re.findall(r"/\s*([0-9]+(?:\.[0-9]+)?)%", result)
+    if not values:
+        return None
+
     try:
-        objects = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+        levels = [float(value) for value in values]
+    except ValueError:
+        return None
+    return max(0, min(100, round(sum(levels) / len(levels))))
+
+
+def get_secondary_device_volume():
+    """Return the volume of a non-default sink with active playback.
+
+    The stream's actual destination is taken from ``pactl list sink-inputs``
+    (the ``Sink:`` field), not PipeWire's ``node.driver-id``. The latter is a
+    graph scheduling/driver relationship and is not a reliable routing target.
+    Paused/corked streams are ignored. If multiple non-default devices are
+    playing, choose the lowest sink index for deterministic behaviour.
+    """
+    default_sink_name = pactl_default_sink_name()
+    if not default_sink_name:
+        debug_log("audio", "Cannot resolve the default output sink with pactl; secondary volume unavailable")
         return None
 
-    streams = []
-    if not isinstance(objects, list):
+    sinks = pactl_sink_table()
+    if sinks is None:
+        debug_log("audio", "Cannot read pactl sink list; secondary volume unavailable")
         return None
-    for obj in objects:
-        if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Node":
-            continue
-        info = obj.get("info") or {}
-        props = info.get("props") or {}
-        if props.get("media.class") != "Stream/Output/Audio":
-            continue
-        if str(info.get("state", "")).lower() != "running":
-            continue
-        node_id = obj.get("id")
-        if isinstance(node_id, int):
-            streams.append((node_id, str(props.get("application.name") or props.get("node.name") or "")))
 
-    streams.sort(key=lambda item: item[0])
-    if len(streams) < 2:
+    default_sink_ids = {sink_id for sink_id, name in sinks.items() if name == default_sink_name}
+    if not default_sink_ids:
+        debug_log(
+            "audio",
+            f"Default sink {default_sink_name!r} is absent from pactl sink list; secondary volume unavailable",
+        )
         return None
-    second_id, second_name = streams[1]
-    volume = volume_from_wpctl(second_id)
-    debug_log("audio", f"Active PipeWire playback streams={len(streams)}; secondary id={second_id} name={second_name!r} volume={volume}")
+
+    active_sink_inputs = pactl_active_sink_inputs()
+    if active_sink_inputs is None:
+        debug_log("audio", "Cannot read pactl sink-input list; secondary volume unavailable")
+        return None
+
+    active_sinks = {
+        sink_id: app_names
+        for sink_id, app_names in active_sink_inputs.items()
+        if sink_id in sinks and sink_id not in default_sink_ids
+    }
+    if not active_sinks:
+        debug_log(
+            "audio",
+            f"No actively playing non-default output sink found (default={default_sink_name})",
+        )
+        return None
+
+    # There is only one secondary bar. With multiple non-default devices in
+    # use, consistently display the lowest pactl sink index.
+    secondary_sink_id = min(active_sinks)
+    secondary_sink_name = sinks[secondary_sink_id]
+    volume = pactl_sink_volume(secondary_sink_name)
+    app_names = ", ".join(sorted(active_sinks[secondary_sink_id]))
+    debug_log(
+        "audio",
+        f"Active non-default output sinks={len(active_sinks)}; "
+        f"default={default_sink_name!r}; secondary sink id={secondary_sink_id} "
+        f"name={secondary_sink_name!r} apps={app_names!r} volume={volume}",
+    )
     return volume
 
 
@@ -1069,7 +1181,7 @@ def main():
         DEBUG_FLAGS.add("all")
 
     print("\n====================================")
-    print(" FOCUS WHEEL - LINUX SERVICE V2.3.1")
+    print(" FOCUS WHEEL - LINUX SERVICE V2.3.3")
     print("====================================")
     print(f"Serial: {args.port} | 115200 baud | FW2 protocol")
     print(f"Telemetry interval: {UPDATE_INTERVAL:.1f}s | Graph window: {HISTORY_SECONDS}s")
@@ -1164,8 +1276,8 @@ def main():
             else:
                 radio7_ducking.update(False, radio7.snapshot())
 
-            if now - last_secondary_poll >= PIPEWIRE_STREAM_POLL_INTERVAL:
-                cached_secondary_volume = get_secondary_stream_volume()
+            if now - last_secondary_poll >= SECONDARY_DEVICE_POLL_INTERVAL:
+                cached_secondary_volume = get_secondary_device_volume()
                 last_secondary_poll = now
 
             if now - last_gpu_poll >= 1.0:
